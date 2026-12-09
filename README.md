@@ -79,7 +79,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
-## 5-Second Install (Previewable & Reversible)
+## 5-Second Install (Previewable, with Pre-Install Snapshots)
 
 Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 
@@ -92,10 +92,10 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
 
 - **Works with 15 AI clients:** Antigravity, Claude Code, Claude Desktop, Cursor, Devin, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, Oh-My-Pi, and Pi (saves `.fastsh.bak` backups, leaves existing MCP servers untouched, resolves physical paths across MSIX virtualization, discovers all DSH profiles including `desktop`/`web`/`tui`/`headless` or targets one via `DSH_PROFILE` / `--profile <name>`, and adds a Windows Start Menu shortcut; pass `--only <id,...>` to configure a subset).
-- **Enforced by default (`--with-rules`):** Writes task-based usage and output-budget rules for Antigravity (`always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Oh-My-Pi, and Pi — plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, DSH, Oh-My-Pi, and Pi — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules without hooks or `# allow-shell` guidance; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass active hooks).
+- **Routing guard by default (`--with-rules`):** Writes task-based usage and output-budget rules for Antigravity (`always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Oh-My-Pi, and Pi — plus lightweight `PreToolUse` routing hooks/guards for Antigravity, Claude Code, ZCode, DSH, Oh-My-Pi, and Pi — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules without hooks or `# allow-shell` guidance). The guards are advisory, not a security boundary: they fail open, and background executions, a trailing `# allow-shell` marker, or `FASTSH_DISABLE_HOOK=1` bypass them by design.
 - **Clean CLI piping & `fetch` parity (`fastsh run`):** Writes command stdout verbatim to stdout and stderr to stderr — the timing footnote prints only to stderr in interactive terminals (suppress with `-q` / `--quiet` or `FASTSH_QUIET=1`), so redirects (`> file`) and pipelines (`| wc -l`) stay uncorrupted. Unpiped `fastsh run "fetch <url>"` returns the same compact structural map as MCP `run` (pass `--max-chars 0` for full distilled markdown, or `--raw` for the raw response without HTML-to-markdown or smart digest).
 - **Non-UTF-8 Windows console & legacy-file safety:** Decodes valid UTF-8 zero-copy, automatically falls back to the active Windows console/OEM/CJK code page (CP936/CP932/CP949/CP950/IBM866/CP125x) for non-UTF-8 child stdout and built-in reads, honors `FASTSH_FALLBACK_ENCODING=<enc>` (or `none` to disable) across child processes, sessions, and built-ins (`cat`, `rg`, `slice`, `awk`, `sed`, `diff`, …), preserves raw bytes across pipes/redirects, and prints a one-line stderr warning whenever invalid UTF-8 bytes still require lossy replacement.
-- **Reversible & zero-trust:** `fastsh uninstall` cleanly removes MCP entries, rules, `fastsh` hooks, and the Start Menu shortcut. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
+- **Clean removal:** `fastsh uninstall` removes MCP entries, rules, `fastsh` hooks, the Start Menu shortcut, and the `.fastsh.bak` pre-install snapshots install created (snapshots are kept while installed so you can restore a pre-install config by hand; uninstall retires them). Add `--purge` to also delete the install directory itself (`%LOCALAPPDATA%\fastsh`: binary, metrics, caches, UI profile) and `%TEMP%` spill files. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
 
 ```powershell
 cargo test --locked

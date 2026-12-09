@@ -961,7 +961,13 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
         .split_once('?')
         .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
 
-    if req.method == "POST" {
+    // Every /api/ route requires the per-launch token, including GET routes:
+    // the snapshot exposes project names and per-agent status, and the token is
+    // embedded in the served page, so a token-less GET would let any local
+    // process (or a DNS-rebinding page that passes the Host check on a path
+    // without one) read it. Only the page shell itself (`/`, `/favicon.svg`)
+    // is served without a token.
+    if path.starts_with("/api/") {
         let supplied = req.headers.get("x-fastsh-token").map(String::as_str);
         if supplied != Some(state.csrf_token.as_str()) {
             write_response(
@@ -1293,10 +1299,18 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
+        let tok = srv.token.clone();
+
+        // Snapshot without the token is rejected
+        let (code_no_tok, _) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code_no_tok, 403);
 
         let (code, body) = send_raw_http(
             srv.addr,
-            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code, 200);
         assert!(!body.contains("NaN"));
@@ -1368,7 +1382,7 @@ mod tests {
         // Snapshot shows 5 events, avoided turns, and at least the failure_loop alert
         let (code_s1, body_s1) = send_raw_http(
             srv.addr,
-            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code_s1, 200);
         let v1: serde_json::Value = serde_json::from_str(&body_s1).unwrap();
@@ -1396,7 +1410,7 @@ mod tests {
 
         let (code_s2, body_s2) = send_raw_http(
             srv.addr,
-            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code_s2, 200);
         let v2: serde_json::Value = serde_json::from_str(&body_s2).unwrap();
@@ -1427,11 +1441,12 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
+        let tok = srv.token.clone();
 
         assert_eq!(srv.last_activity_ms.load(Ordering::Relaxed), 0);
         let (code, _) = send_raw_http(
             srv.addr,
-            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code, 200);
         assert!(srv.last_activity_ms.load(Ordering::Relaxed) > 0);
@@ -1449,6 +1464,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
+        let tok = srv.token.clone();
 
         // Keep an idle TCP socket open (mimics Edge/Chromium speculative preconnect).
         let _idle_sock = TcpStream::connect(srv.addr).unwrap();
@@ -1456,7 +1472,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (code, body) = send_raw_http(
             srv.addr,
-            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code, 200);
         assert!(started.elapsed() < Duration::from_millis(1000));
@@ -1856,7 +1872,7 @@ mod tests {
 
         let (code_ping, _) = send_raw_http(
             srv.addr,
-            &format!("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            &format!("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\n\r\n"),
         );
         assert_eq!(code_ping, 204);
 

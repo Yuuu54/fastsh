@@ -2110,7 +2110,7 @@
 
   async function refresh(force = false) {
     try {
-      const res = await fetch(buildUrl(), { cache: "no-store" });
+      const res = await fetch(buildUrl(), { cache: "no-store", headers: { "X-Fastsh-Token": TOKEN } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const snap = await res.json();
       setLiveStatus(true);
@@ -3287,7 +3287,7 @@
   }, 1500);
   setInterval(() => {
     if (document.hidden && !st.pollingPaused && !goodbyeSent) {
-      fetch("/api/ping").catch(() => {});
+      fetch("/api/ping", { headers: { "X-Fastsh-Token": TOKEN } }).catch(() => {});
     }
   }, 60000);
 })();

@@ -1,6 +1,6 @@
 # AI Agent Setup Guide
 
-`fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` enforcement hooks, and a Windows Start Menu shortcut in one step.
+`fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` routing hooks (advisory guards), and a Windows Start Menu shortcut in one step.
 
 ---
 
@@ -21,11 +21,12 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, and Pi, plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
-- **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
+- **Routing guard from `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, and Pi, plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Oh-My-Pi/Pi) to route agents away from accidental PowerShell/Bash fallbacks. The guard is advisory, not a security boundary: rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}`) if `fastsh` MCP is unconfigured, on missing binary, daemons/background executions, `FASTSH_DISABLE_HOOK=1`, or commands ending with a `# allow-shell` marker.
+- **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`), and the `.fastsh.bak` pre-install snapshots (kept while installed for manual recovery; retired by uninstall). Add `--purge` to also delete the install directory (binary, metrics, caches, UI profile) and `%TEMP%` spill files:
   ```powershell
   fastsh uninstall
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh"
+  # or, to remove everything including %LOCALAPPDATA%\fastsh:
+  fastsh uninstall --purge
   ```
 
 ---

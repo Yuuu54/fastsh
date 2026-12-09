@@ -525,9 +525,15 @@ export function apply(ctx) {
     const cmd = String(args.command ?? args.cmd ?? '').trim();
     if (!cmd) return undefined;
     const low = cmd.toLowerCase();
+    // Escape markers count only in unambiguous positions (trailing comment,
+    // own comment line, or standalone token) so a marker embedded in an
+    // argument or a quoted string does not slip past the guard.
+    const hasMarker =
+      low.trimEnd().endsWith('# allow-shell') ||
+      low.split('\n').some((line) => line.trim() === '# allow-shell') ||
+      low.split(/[^a-z0-9_]+/).includes('fastsh_allow_shell');
     if (
-      low.includes('# allow-shell') ||
-      low.includes('fastsh_allow_shell') ||
+      hasMarker ||
       low.includes('fastsh.exe') ||
       low.includes('fastsh-windows') ||
       low.includes('fastsh install') ||
@@ -548,14 +554,23 @@ type PiApi = {
 };
 
 const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
-const ALLOW_TOKENS = [
-  "# allow-shell",
-  "fastsh_allow_shell",
+const SELF_TOKENS = [
   "fastsh.exe",
   "fastsh-windows",
   "fastsh install",
   "fastsh uninstall",
 ];
+
+// Escape markers ("# allow-shell", "fastsh_allow_shell") count only in
+// unambiguous positions — trailing comment, own comment line, or standalone
+// token — so a marker embedded in an argument or a quoted string does not
+// slip past the guard. The literal marker strings stay in this comment and
+// in `hasEscapeMarker` for the Rust/JS parity test.
+function hasEscapeMarker(low: string): boolean {
+  if (low.trimEnd().endsWith("# allow-shell")) return true;
+  if (low.split("\n").some((line) => line.trim() === "# allow-shell")) return true;
+  return low.split(/[^a-z0-9_]+/).includes("fastsh_allow_shell");
+}
 
 function envFlagEnabled(name: string): boolean {
   const v = (process.env[name] ?? "").trim().toLowerCase();
@@ -584,7 +599,7 @@ export default function fastshGuard(pi: PiApi) {
     const cmd = String(input.command ?? input.cmd ?? "").trim();
     if (!cmd) return;
     const low = cmd.toLowerCase();
-    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    if (hasEscapeMarker(low) || SELF_TOKENS.some((token) => low.includes(token))) return;
     return {
       block: true,
       reason:
@@ -669,13 +684,39 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
 }
 
+/// The two escape markers only count in unambiguous positions, so a command
+/// cannot slip past the guard by embedding a marker inside an argument, a
+/// quoted string, or a URL:
+/// - `# allow-shell` must be the trailing comment of the whole command, or a
+///   comment line of its own.
+/// - `fastsh_allow_shell` must appear as a standalone token.
+/// The remaining allow tokens (fastsh's own binary / install / uninstall
+/// invocations, host-internal prefixes) keep substring matching: they mark
+/// commands that call fastsh itself, not arbitrary payloads.
+fn has_escape_marker(low: &str) -> bool {
+    if low.trim_end().ends_with("# allow-shell") {
+        return true;
+    }
+    if low.lines().any(|line| line.trim() == "# allow-shell") {
+        return true;
+    }
+    low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == "fastsh_allow_shell")
+}
+
 fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
-    NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
+    if has_escape_marker(&low) {
+        return true;
+    }
+    NATIVE_SHELL_ALLOW_TOKENS
+        .iter()
+        .filter(|tok| **tok != "# allow-shell" && **tok != "fastsh_allow_shell")
+        .any(|tok| low.contains(tok))
 }
 
 fn evaluate_pre_tool_use_hook_with_homes(
@@ -1049,9 +1090,9 @@ pub fn run_install_opts(
     )
 }
 
-pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
+pub fn run_uninstall(dry_run: bool, purge: bool) -> Result<String, String> {
     let homes = HomePaths::from_env()?;
-    run_uninstall_with_paths(&homes, dry_run)
+    run_uninstall_with_paths_and_purge(&homes, dry_run, purge)
 }
 
 #[allow(dead_code)]
@@ -1279,7 +1320,7 @@ pub fn run_install_filtered(
                                 content,
                                 StandaloneFileSpec {
                                     marker: *marker,
-                                    save_backup: false,
+                                    save_backup: true,
                                 },
                             ) {
                                 Ok(StandaloneWriteOutcome::Written { .. }) => {
@@ -1459,6 +1500,14 @@ fn msix_physical_path(homes: &HomePaths, path: &Path) -> Option<PathBuf> {
 }
 
 pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<String, String> {
+    run_uninstall_with_paths_and_purge(homes, dry_run, false)
+}
+
+pub fn run_uninstall_with_paths_and_purge(
+    homes: &HomePaths,
+    dry_run: bool,
+    purge: bool,
+) -> Result<String, String> {
     let start = Instant::now();
     let mut out = String::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1470,6 +1519,42 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     out.push_str("================\n\nAgents:\n");
 
     let targets = detect_targets_with_opts(homes, false);
+
+    // Files install may have snapshotted with ensure_backup: every agent
+    // config, rule file, and hook file. Collected up front so uninstall can
+    // retire the snapshots at the end (see the Backups section below).
+    let mut backup_candidates: Vec<PathBuf> = Vec::new();
+    {
+        let mut push_unique = |p: PathBuf| {
+            if !backup_candidates.contains(&p) {
+                backup_candidates.push(p);
+            }
+        };
+        for t in &targets {
+            push_unique(t.config_path.clone());
+        }
+        for r in detect_rule_targets(homes, &targets, true, true) {
+            match r {
+                RuleTarget::Standalone { path, .. } | RuleTarget::MarkedBlock { path, .. } => {
+                    push_unique(path);
+                }
+            }
+        }
+        for h in detect_hook_targets(homes, &targets, true) {
+            match h {
+                HookTarget::Json { path, .. } => push_unique(path),
+                HookTarget::Standalone {
+                    path, cordis_patch, ..
+                } => {
+                    push_unique(path);
+                    if let Some(c) = cordis_patch {
+                        push_unique(c);
+                    }
+                }
+            }
+        }
+    }
+
     for t in &targets {
         if !t.config_path.is_file() {
             out.push_str(&format!("  - {:<15} not found ({})\n", t.name, t.config_path.display()));
@@ -1711,6 +1796,105 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                     warnings.push(warn);
                 }
             }
+        }
+    }
+
+    // Backups: a `.fastsh.bak` snapshot exists so the user can manually
+    // restore a pre-install config while fastsh is installed. Once uninstall
+    // has taken fastsh's entries back out, the snapshot has served its
+    // purpose — retire it, so a later reinstall snapshots the then-current
+    // config instead of resurrecting the oldest one forever. Snapshots for
+    // files whose uninstall step reported a warning are kept.
+    {
+        let warn_text = warnings.join("\n");
+        let mut bak_removed = 0usize;
+        let mut bak_would_remove = 0usize;
+        for p in &backup_candidates {
+            if warn_text.contains(&p.display().to_string()) {
+                continue;
+            }
+            let bak = backup_path(p);
+            if !bak.is_file() {
+                continue;
+            }
+            if dry_run {
+                bak_would_remove += 1;
+            } else if fs::remove_file(&bak).is_ok() {
+                bak_removed += 1;
+            }
+        }
+        if bak_removed > 0 || bak_would_remove > 0 {
+            out.push_str("\nBackups:\n");
+            if dry_run {
+                out.push_str(&format!(
+                    "  ✔ would remove {bak_would_remove} backup snapshot(s) (.fastsh.bak)\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  ✔ removed {bak_removed} backup snapshot(s) (.fastsh.bak)\n"
+                ));
+            }
+        }
+    }
+
+    if purge {
+        out.push_str("\nPurge:\n");
+        let install_dir = homes.local_appdata.join("fastsh");
+        if dry_run {
+            if install_dir.exists() {
+                out.push_str(&format!(
+                    "  ✔ would remove {} (binary, metrics, caches, UI profile)\n",
+                    install_dir.display()
+                ));
+            } else {
+                out.push_str(&format!("  - not found ({})\n", install_dir.display()));
+            }
+        } else if install_dir.exists() {
+            match fs::remove_dir_all(&install_dir) {
+                Ok(()) => out.push_str(&format!(
+                    "  ✔ removed {} (binary, metrics, caches, UI profile)\n",
+                    install_dir.display()
+                )),
+                Err(e) => {
+                    let warn = format!("{}: {e}", install_dir.display());
+                    out.push_str(&format!("  ⚠ {warn}\n"));
+                    warnings.push(warn);
+                }
+            }
+        } else {
+            out.push_str(&format!("  - not found ({})\n", install_dir.display()));
+        }
+
+        // Overflow spill files live outside the install dir, in %TEMP%.
+        let temp_dir = std::env::temp_dir();
+        let mut spill_removed = 0usize;
+        let mut spill_would_remove = 0usize;
+        if let Ok(entries) = fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !(name_str.starts_with("fastsh-out-") && name_str.ends_with(".txt")) {
+                    continue;
+                }
+                if dry_run {
+                    spill_would_remove += 1;
+                } else if fs::remove_file(entry.path()).is_ok() {
+                    spill_removed += 1;
+                }
+            }
+        }
+        if dry_run && spill_would_remove > 0 {
+            out.push_str(&format!(
+                "  ✔ would remove {spill_would_remove} spill file(s) from {}\n",
+                temp_dir.display()
+            ));
+        } else if spill_removed > 0 {
+            out.push_str(&format!(
+                "  ✔ removed {spill_removed} spill file(s) from {}\n",
+                temp_dir.display()
+            ));
         }
     }
 
@@ -2030,13 +2214,17 @@ fn remove_start_menu_shortcut(_shortcut_path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+fn backup_path(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".fastsh.bak");
+    PathBuf::from(bak)
+}
+
 fn ensure_backup(path: &Path) -> Result<bool, String> {
     if !path.is_file() {
         return Ok(false);
     }
-    let mut bak = path.as_os_str().to_os_string();
-    bak.push(".fastsh.bak");
-    let bak_path = PathBuf::from(bak);
+    let bak_path = backup_path(path);
     if bak_path.exists() {
         return Ok(false);
     }
@@ -2695,7 +2883,14 @@ fn is_standalone_file_managed(path: &Path, marker: Option<&str>) -> bool {
         Some(m) => fs::read_to_string(path)
             .map(|raw| strip_bom(&raw).starts_with(m))
             .unwrap_or(false),
-        None => path.is_file(),
+        // Marker-less standalone files (agent rule files) carry no header
+        // marker, so ownership is decided by content: fastsh-generated rule
+        // files always name fastsh, and anything else is treated as
+        // user-owned and left untouched. Previously any existing file at
+        // the target path counted as managed and was overwritten.
+        None => fs::read_to_string(path)
+            .map(|raw| strip_bom(&raw).to_ascii_lowercase().contains("fastsh"))
+            .unwrap_or(false),
     }
 }
 
@@ -3979,6 +4174,111 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&empty_base);
+    }
+
+    #[test]
+    fn escape_markers_only_count_in_unambiguous_positions() {
+        // Trailing comment and own-line comment markers allow.
+        assert!(should_allow_native_shell("git push # allow-shell", false));
+        assert!(should_allow_native_shell("git push\n# allow-shell", false));
+        assert!(should_allow_native_shell("echo fastsh_allow_shell", false));
+        // Markers embedded in arguments, strings, or longer tokens do not.
+        assert!(!should_allow_native_shell(
+            "echo '# allow-shell' && calc",
+            false
+        ));
+        assert!(!should_allow_native_shell(
+            "curl 'https://example.test/?q=# allow-shell' && calc",
+            false
+        ));
+        assert!(!should_allow_native_shell("echo xfastsh_allow_shell", false));
+        assert!(!should_allow_native_shell("git status", false));
+        // Self-invocation exemptions and daemon/empty allowances are unchanged.
+        assert!(should_allow_native_shell(".\\fastsh.exe install", false));
+        assert!(should_allow_native_shell("npm run dev", true));
+        assert!(should_allow_native_shell("", false));
+    }
+
+    #[test]
+    fn standalone_rule_file_user_owned_is_preserved_and_managed_gets_backup() {
+        let (base, _homes) = temp_homes("standalone_b4");
+        let dir = base.join("rules");
+        fs::create_dir_all(&dir).unwrap();
+
+        // A same-named file whose content is not fastsh's is user-owned:
+        // install must skip it instead of overwriting.
+        let user_file = dir.join("fastsh.md");
+        fs::write(&user_file, "# My own notes\nNothing about the tool.\n").unwrap();
+        assert!(!is_standalone_file_managed(&user_file, None));
+        let outcome = upsert_standalone_file(
+            &user_file,
+            "# fastsh Usage (Windows)\nreplacement\n",
+            StandaloneFileSpec {
+                marker: None,
+                save_backup: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, StandaloneWriteOutcome::SkippedUserOwned));
+        assert!(fs::read_to_string(&user_file).unwrap().contains("My own notes"));
+
+        // A fastsh-generated file is managed: overwriting it now keeps a
+        // `.fastsh.bak` snapshot of the previous content.
+        let managed = dir.join("managed.md");
+        fs::write(&managed, "# fastsh Usage (Windows)\nold body\n").unwrap();
+        assert!(is_standalone_file_managed(&managed, None));
+        let outcome = upsert_standalone_file(
+            &managed,
+            "# fastsh Usage (Windows)\nnew body\n",
+            StandaloneFileSpec {
+                marker: None,
+                save_backup: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            StandaloneWriteOutcome::Written { backed_up: true }
+        ));
+        let bak = managed.with_file_name("managed.md.fastsh.bak");
+        assert!(fs::read_to_string(&bak).unwrap().contains("old body"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uninstall_retires_backups_and_purge_removes_install_dir() {
+        let (base, homes) = temp_homes("uninstall_bak_purge");
+        let cfg_dir = homes.user_profile.join(".cursor");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = cfg_dir.join("mcp.json");
+        fs::write(&cfg, r#"{"mcpServers":{"other":{"command":"node"}}}"#).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
+        let bak = cfg.with_file_name("mcp.json.fastsh.bak");
+        assert!(bak.is_file());
+
+        // Dry-run reports the snapshot retirement without removing it.
+        let dry = run_uninstall_with_paths(&homes, true).unwrap();
+        assert!(dry.contains("would remove 1 backup snapshot"), "{dry}");
+        assert!(bak.is_file());
+
+        // Live uninstall retires the snapshot.
+        let live = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(live.contains("removed 1 backup snapshot"), "{live}");
+        assert!(!bak.exists());
+
+        // Purge removes the install dir (binary copy, metrics, caches).
+        let install_dir = homes.local_appdata.join("fastsh");
+        assert!(install_dir.join("fastsh.exe").is_file());
+        let purge_dry = run_uninstall_with_paths_and_purge(&homes, true, true).unwrap();
+        assert!(purge_dry.contains("would remove"), "{purge_dry}");
+        assert!(install_dir.exists());
+        let purged = run_uninstall_with_paths_and_purge(&homes, false, true).unwrap();
+        assert!(purged.contains("removed"), "{purged}");
+        assert!(!install_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

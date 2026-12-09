@@ -99,6 +99,10 @@ enum Commands {
         /// Preview changes without modifying files
         #[arg(long)]
         dry_run: bool,
+        /// Also delete the install directory (%LOCALAPPDATA%\fastsh: binary,
+        /// metrics, caches, UI profile) and %TEMP% spill files
+        #[arg(long)]
+        purge: bool,
     },
     /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, or zcode
     Hook {
@@ -870,7 +874,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         },
-        Commands::Uninstall { dry_run } => match install::run_uninstall(dry_run) {
+        Commands::Uninstall { dry_run, purge } => match install::run_uninstall(dry_run, purge) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
                 eprintln!("uninstall error: {e}");

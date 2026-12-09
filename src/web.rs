@@ -55,6 +55,11 @@ struct MemCacheEntry {
 enum SsrfPolicy {
     Strict,
     LoopbackOnly,
+    /// For endpoints the user configured themselves (the SearXNG base URL):
+    /// loopback and private addresses stay reachable so a self-hosted
+    /// instance works, but link-local / cloud-metadata destinations and
+    /// metadata hostnames are still blocked.
+    UserConfigured,
 }
 
 struct SsrfSafeResolver {
@@ -151,7 +156,9 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
             let loopback_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::LoopbackOnly,
             }))?;
-            let provider_client = build_http_client(None)?;
+            let provider_client = build_http_client(Some(SsrfSafeResolver {
+                policy: SsrfPolicy::UserConfigured,
+            }))?;
 
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
@@ -571,6 +578,9 @@ pub struct FetchResult {
 }
 
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
+    if policy == SsrfPolicy::UserConfigured {
+        return is_ip_allowed_user_configured(ip);
+    }
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
@@ -632,8 +642,64 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
     }
 }
 
+/// Address check for `SsrfPolicy::UserConfigured`: the endpoint itself is
+/// user-supplied (typically a self-hosted SearXNG on loopback or a LAN
+/// address), so private ranges stay allowed. What remains blocked is the
+/// part that is never a legitimate search endpoint: link-local addresses
+/// (including the 169.254.169.254 cloud metadata service), unspecified and
+/// multicast addresses, and IPv6 transition forms that embed an IPv4
+/// address past the checker.
+fn is_ip_allowed_user_configured(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            !(oct[0] == 0 // 0.0.0.0/8 ("this network")
+                || (oct[0] == 169 && oct[1] == 254) // Link-local / IMDS 169.254.0.0/16
+                || oct[0] >= 224 // Multicast + reserved
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation())
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            let seg = v6.segments();
+            let is_v4_mapped = v6.to_ipv4_mapped().is_some()
+                || (seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0xffff);
+            let is_v4_compat = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || is_v4_mapped
+                || is_v4_compat
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
+                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfec0) // Site-local fec0::/10
+        }
+    }
+}
+
 fn is_disallowed_hostname(host: &str, policy: SsrfPolicy) -> bool {
     let low = host.trim_end_matches('.').to_ascii_lowercase();
+    if policy == SsrfPolicy::UserConfigured {
+        // A self-hosted endpoint may legitimately live under .local/.internal
+        // names; cloud metadata hostnames stay blocked under every policy.
+        return low.is_empty() || low == "metadata" || low.starts_with("metadata.");
+    }
     if low.is_empty()
         || low.ends_with(".local")
         || low.ends_with(".internal")
@@ -911,6 +977,9 @@ async fn fetch_url_internal(
         let client = match cur_policy {
             SsrfPolicy::LoopbackOnly => &rt.loopback_client,
             SsrfPolicy::Strict => &rt.strict_client,
+            // Fetch policies never select UserConfigured; mapped for
+            // exhaustiveness to the provider client that carries it.
+            SsrfPolicy::UserConfigured => &rt.provider_client,
         };
         let mut req = client.request(Method::GET, cur_url.clone()).timeout(rem);
         if opts.raw {
@@ -2802,6 +2871,30 @@ async fn query_provider(
             .await
             .map_err(|e| e.to_string())?,
         SearchProvider::Searxng(base) => {
+            // The DNS resolver never sees IP-literal hosts, so validate a
+            // literal SearXNG address (and metadata hostnames) up front;
+            // hostnames are checked again by the resolver on connect.
+            if let Ok(parsed) = Url::parse(base) {
+                if let Some(host) = parsed.host_str() {
+                    let clean = host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
+                    if is_disallowed_hostname(&clean, SsrfPolicy::UserConfigured) {
+                        return Err(format!(
+                            "websearch: SEARXNG_URL host '{host}' is not allowed"
+                        ));
+                    }
+                    if let Ok(ip) = clean.parse::<IpAddr>() {
+                        if !is_ip_allowed(ip, SsrfPolicy::UserConfigured) {
+                            return Err(format!(
+                                "websearch: SEARXNG_URL address '{ip}' is not allowed"
+                            ));
+                        }
+                    }
+                }
+            }
             let url = format!("{}/search", base.trim_end_matches('/'));
             rt.provider_client
                 .get(url)
@@ -3129,6 +3222,28 @@ mod tests {
         let sec = extract_section_md(md, "Real Section").unwrap();
         assert!(sec.contains("Body line"));
         assert!(extract_section_md(md, "FakeHeading").is_none());
+    }
+
+    #[test]
+    fn user_configured_policy_allows_self_hosted_but_blocks_metadata() {
+        let p = SsrfPolicy::UserConfigured;
+        // Self-hosted SearXNG shapes stay reachable.
+        assert!(is_ip_allowed("127.0.0.1".parse().unwrap(), p));
+        assert!(is_ip_allowed("192.168.1.20".parse().unwrap(), p));
+        assert!(is_ip_allowed("10.0.0.5".parse().unwrap(), p));
+        assert!(is_ip_allowed("8.8.8.8".parse().unwrap(), p));
+        assert!(is_ip_allowed("::1".parse().unwrap(), p));
+        // Metadata / link-local and other never-legitimate targets stay blocked.
+        assert!(!is_ip_allowed("169.254.169.254".parse().unwrap(), p));
+        assert!(!is_ip_allowed("169.254.10.20".parse().unwrap(), p));
+        assert!(!is_ip_allowed("fe80::1".parse().unwrap(), p));
+        assert!(!is_ip_allowed("0.0.0.0".parse().unwrap(), p));
+        assert!(!is_ip_allowed("224.0.0.1".parse().unwrap(), p));
+        assert!(is_disallowed_hostname("metadata.google.internal", p));
+        assert!(is_disallowed_hostname("metadata", p));
+        assert!(!is_disallowed_hostname("searxng.local", p));
+        assert!(!is_disallowed_hostname("searxng.internal", p));
+        assert!(!is_disallowed_hostname("localhost", p));
     }
 
     #[tokio::test]

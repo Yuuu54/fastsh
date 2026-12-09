@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::thread;
 #[cfg(windows)]
 use std::time::Instant;
@@ -1367,11 +1368,81 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Per-install random salt for `hash_op_sig`, stored next to the metrics
+/// ledger as `metrics-salt`. Without a salt, the op signature was a plain
+/// unsalted FNV-1a of the full command string: anyone holding the ledger
+/// could recognize repeated commands and brute-force short or guessable
+/// commands back to their plaintext. Mixing in a locally generated salt
+/// keeps same-machine grouping (retry-loop alerts) intact while removing
+/// that dictionary property. The salt never leaves the machine, like the
+/// ledger itself. If the salt file cannot be created (ledger directory not
+/// writable), the salt falls back to a per-process value: grouping then
+/// holds only within that process run, and signatures written by different
+/// runs will not match each other.
+fn op_sig_salt() -> &'static str {
+    static SALT: OnceLock<String> = OnceLock::new();
+    SALT.get_or_init(load_or_create_op_sig_salt)
+}
+
+fn load_or_create_op_sig_salt() -> String {
+    let salt_path = metrics_path().with_file_name("metrics-salt");
+    let read_existing = |path: &Path| -> Option<String> {
+        let raw = fs::read_to_string(path).ok()?;
+        let s = raw.trim().to_string();
+        if s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(s)
+        } else {
+            None
+        }
+    };
+    if let Some(s) = read_existing(&salt_path) {
+        return s;
+    }
+    // No RNG dependency: seed from wall-clock nanoseconds, the pid, and a
+    // stack address, then stretch through FNV-1a rounds. This only needs to
+    // be unique per install and unpredictable from the ledger alone.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let marker = 0u8;
+    let seed = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ (&marker as *const u8 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df ^ seed.rotate_left(23);
+    for i in 0..64u64 {
+        h1 ^= (seed >> (i % 56)) as u8 as u64 ^ i;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= h1 as u8 as u64 ^ (i << 1);
+    }
+    let salt = format!("{h1:016x}{h2:016x}");
+    if let Some(parent) = salt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match OpenOptions::new().write(true).create_new(true).open(&salt_path) {
+        Ok(mut f) => {
+            let _ = f.write_all(salt.as_bytes());
+        }
+        Err(_) => {
+            // Another process created it first (or the location is not
+            // writable): prefer the stored salt when one appeared.
+            if let Some(s) = read_existing(&salt_path) {
+                return s;
+            }
+        }
+    }
+    salt
+}
+
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in project
+    for &b in op_sig_salt()
         .as_bytes()
         .iter()
+        .chain(std::iter::once(&0u8))
+        .chain(project.as_bytes())
         .chain(std::iter::once(&0u8))
         .chain(cmd.trim().as_bytes())
     {
